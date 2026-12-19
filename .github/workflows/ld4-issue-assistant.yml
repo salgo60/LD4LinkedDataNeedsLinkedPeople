@@ -34,7 +34,94 @@ jobs:
           import urllib.error
           
           ALLOWED = {"salgo60", "visbystar"}
-          MODEL = "gpt-6.1-terra"
+          # USD per million tokens, standard text rates, 2026-12-19.
+          # Source: https://developers.openai.com/api/docs/pricing
+          MODELS = {
+              "terra": ("gpt-6.1-terra", 1.0, 0.05, 5.0),
+              "sol": ("gpt-6.2-sol", 2.0, 0.10, 10.0),
+              "astra": ("gpt-6.3-astra", 8.0, 0.40, 40.0),
+          }
+          DEFAULT_MODEL = "sol"
+          HELP = (
+              "Skriv `@chatgpt Din fråga` (Sol som standard), eller välj "
+              "`@chatgpt /terra Din fråga`, `@chatgpt /sol Din fråga` eller "
+              "`@chatgpt /astra Din fråga`. "
+              "`@chatgpt /test` kontrollerar triggern utan API-anrop."
+          )
+          
+          def select_model(prompt):
+              if prompt.startswith("/"):
+                  parts = prompt.split(maxsplit=1)
+                  alias = parts[0][1:].lower()
+                  if alias not in MODELS:
+                      return None, ""
+                  return alias, parts[1].strip() if len(parts) > 1 else ""
+              return DEFAULT_MODEL, prompt
+          
+          def usage_summary(response, alias):
+              usage = response.get("usage")
+              if not isinstance(usage, dict):
+                  return "*Tokenförbrukning och kostnad: API:t rapporterade ingen användningsstatistik.*"
+              inputs = usage.get("input_tokens")
+              outputs = usage.get("output_tokens")
+              if not all(type(n) is int and n >= 0 for n in (inputs, outputs)):
+                  return "*Tokenförbrukning och kostnad: ofullständig användningsstatistik.*"
+              details = usage.get("input_tokens_details") or {}
+              cached = details.get("cached_tokens", 0)
+              if type(cached) is not int or not 0 <= cached <= inputs:
+                  cached = 0
+              _, in_rate, cache_rate, out_rate = MODELS[alias]
+              if inputs > 272000:
+                  in_rate *= 2
+                  cache_rate *= 2
+                  out_rate *= 1.5
+              cost = ((inputs - cached) * in_rate + cached * cache_rate + outputs * out_rate) / 1000000
+              return (f"*Token: {inputs:,} in ({cached:,} cachade), {outputs:,} ut. "
+                      f"Uppskattad API-kostnad: USD {cost:.6f} "
+                      "(standardpris 2026-12-19; exkl. ev. cache-skrivning och andra tillägg; "
+                      "kontrollera faktisk kostnad i OpenAI Usage).*")
+
+          def api_error(exc):
+              status = getattr(exc, "code", None)
+              safe_codes = {
+                  "rate_limit_exceeded": "Tillfällig anropsgräns. Vänta innan du försöker igen.",
+                  "slow_down": "Minska anropsfrekvensen och vänta innan nytt försök.",
+                  "credit_balance_exhausted": "API-krediterna är slut. Kontrollera OpenAI Billing.",
+                  "insufficient_quota": "Kontrollera API-krediter, projekt- och kostnadsgränser.",
+                  "organization_usage_limit_exceeded": "Organisationens användningsgräns nådd.",
+                  "organization_spend_limit_exceeded": "Organisationens kostnadsgräns nådd.",
+                  "project_spend_limit_exceeded": "Projektets kostnadsgräns nådd.",
+                  "api_key_spend_limit_exceeded": "API-nyckelns kostnadsgräns nådd.",
+                  "invalid_api_key": "Kontrollera API-nyckeln i GitHub Actions Secrets.",
+                  "model_not_found": "Kontrollera att API-projektet har tillgång till vald modell.",
+                  "invalid_request_error": "Kontrollera anropets parametrar och vald modell.",
+              }
+              err_code = None
+              if isinstance(exc, urllib.error.HTTPError):
+                  try:
+                      payload = json.loads(exc.read(16384))
+                      err = payload.get("error", {})
+                      for field in ("code", "type"):
+                          candidate = err.get(field)
+                          if isinstance(candidate, str) and candidate in safe_codes:
+                              err_code = candidate
+                              break
+                  except (ValueError, AttributeError, OSError):
+                      pass
+              if err_code:
+                  explanation = safe_codes[err_code]
+              elif status == 429:
+                  explanation = "Anrops-, kredit- eller kostnadsgräns. Kontrollera Billing och Limits innan nytt försök."
+              elif status in (401, 403):
+                  explanation = "Kontrollera nyckelns behörighet, projekt och modellåtkomst."
+              else:
+                  explanation = "Kontrollera API-konfigurationen och vald modell."
+              # Never publish the raw API error body (it may contain sensitive details).
+              print(f"OpenAI API failed: HTTP {status or 'unknown'}, code {err_code or 'unknown'}")
+              return (f"Inget AI-svar kunde skapas. HTTP-status: {status or 'okänd'}. "
+                      + (f"Felkod: `{err_code}`. " if err_code else "")
+                      + explanation)
+
           
           def question(event):
               comment = event.get("comment", {})
@@ -62,6 +149,8 @@ jobs:
               if prompt is None:
                   print("Ignored: not an authorized issue command")
                   return
+              alias, prompt_text = select_model(prompt)
+              model = MODELS[alias][0] if alias else None
               repo = os.environ["GITHUB_REPOSITORY"]
               issue = event["issue"]
               number = int(issue["number"])
@@ -94,18 +183,19 @@ jobs:
                                 "url": c.get("html_url"),
                                 "body": (c.get("body") or "")[:1500]}
                                for c in comments[-15:]],
-                  "request": prompt
+                  "request": prompt_text
               }
               source = f"https://github.com/{repo}/issues/{number}#issuecomment-{comment_id}"
               key = os.environ.get("OPENAI_API_KEY", "")
-              if not prompt:
-                  answer = "Skriv en fråga efter kommandot, exempelvis `@chatgpt Sammanfatta ärendet.`"
-                  mode = "Hjälp"
-              elif prompt.lower() == "/test":
+              usage_note = ""
+              if prompt.lower() == "/test":
                   answer = (f"✅ GitHub-triggern fungerar för issue #{number}. "
                             f"Läste ärendebeskrivningen och {len(context['comments'])} kommentarer. "
                             "Detta är ett tekniskt test; ingen OpenAI API-förfrågan gjordes.")
                   mode = "Tekniskt test – utan API-kostnad"
+              elif alias is None or not prompt_text:
+                  answer = HELP
+                  mode = "Hjälp – utan API-kostnad"
               elif not key:
                   answer = ("✅ GitHub-triggern fungerar. Jag tog emot din fråga och läste ärendet. "
                             "Detta är ett tekniskt demotest, inte ett AI-genererat svar. "
@@ -115,7 +205,7 @@ jobs:
               else:
                   try:
                       response, _ = request("https://api.openai.com/v1/responses", key, {
-                          "model": MODEL, "store": False,
+                          "model": model, "store": False,
                           "max_output_tokens": 1500,
                           "instructions": (
                               "Du är LD4:s AI-assistent för kulturarv och länkade data. "
@@ -132,20 +222,24 @@ jobs:
                                          if item.get("type") == "message"
                                          for part in item.get("content", [])
                                          if part.get("type") == "output_text").strip()
+                      usage_note = "\n\n" + usage_summary(response, alias)
                       if not answer:
-                          raise RuntimeError("Empty model response")
-                      mode = "AI-genererat förslag · " + MODEL
+                          answer = "Modellen returnerade ingen synlig text. Försök med en kortare fråga eller en annan modell."
+                          mode = "Tomt AI-svar · " + model
+                      else:
+                          if response.get("status") == "incomplete":
+                              answer += "\n\n*OBS: API:t rapporterade att svaret är ofullständigt.*"
+                          mode = "AI-genererat förslag · " + model
                   except (urllib.error.URLError, ValueError, RuntimeError) as exc:
-                      code = getattr(exc, "code", None)
-                      mode = "API-fel"
-                      answer = f"Inget AI-svar kunde skapas. Kontrollera Actions-loggen och API-konfigurationen. HTTP-status: {code or 'okänd'}."
+                      mode = "API-fel · " + model
+                      answer = api_error(exc)
               # Avoid accidental notifications from model-generated mentions.
               if mode.startswith("AI-genererat"):
                   answer = re.sub(r"@(?!\u200b)", "@\u200b", answer)
               message = (f"{marker}\n### 🤖 LD4 Issue Assistant\n"
                          f"**{mode}** · [Frågan]({source}) · "
                          f"[Körning](https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']})\n\n"
-                         + answer[:12000] + "\n\n*Förslag för mänsklig granskning. Kontext: ärendebeskrivningen och högst 15 senaste kommentarer; långa texter kan vara avkortade.*")
+                         + answer[:12000] + usage_note + "\n\n*Förslag för mänsklig granskning. Kontext: ärendebeskrivningen och högst 15 senaste kommentarer; långa texter kan vara avkortade.*")
               request(url, token, {"body": message})
           
           if __name__ == "__main__":
