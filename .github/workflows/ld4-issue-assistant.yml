@@ -101,6 +101,11 @@ jobs:
               if not prompt:
                   answer = "Skriv en fråga efter kommandot, exempelvis `@chatgpt Sammanfatta ärendet.`"
                   mode = "Hjälp"
+              elif prompt.lower() == "/test":
+                  answer = (f"✅ GitHub-triggern fungerar för issue #{number}. "
+                            f"Läste ärendebeskrivningen och {len(context['comments'])} kommentarer. "
+                            "Detta är ett tekniskt test; ingen OpenAI API-förfrågan gjordes.")
+                  mode = "Tekniskt test – utan API-kostnad"
               elif not key:
                   answer = ("✅ GitHub-triggern fungerar. Jag tog emot din fråga och läste ärendet. "
                             "Detta är ett tekniskt demotest, inte ett AI-genererat svar. "
@@ -135,7 +140,8 @@ jobs:
                       mode = "API-fel"
                       answer = f"Inget AI-svar kunde skapas. Kontrollera Actions-loggen och API-konfigurationen. HTTP-status: {code or 'okänd'}."
               # Avoid accidental notifications from model-generated mentions.
-              answer = re.sub(r"@(?!\u200b)", "@\u200b", answer)
+              if mode.startswith("AI-genererat"):
+                  answer = re.sub(r"@(?!\u200b)", "@\u200b", answer)
               message = (f"{marker}\n### 🤖 LD4 Issue Assistant\n"
                          f"**{mode}** · [Frågan]({source}) · "
                          f"[Körning](https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']})\n\n"
